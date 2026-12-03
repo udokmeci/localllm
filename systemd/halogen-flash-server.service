@@ -1,0 +1,26 @@
+[Unit]
+Description=Halogen Flash Server — Qwen3.8-Flash-Next on Strix Halo (gfx1151)
+Documentation=https://github.com/peonist-ai/halogen-flash-server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/home/ugur/udokmeci/localllm
+ExecStart=/home/ugur/udokmeci/localllm/run_halogen_flash.sh
+
+# The checkpoint is 62 GiB and the lookup table is memory-mapped on top of
+# it; a cold start reads that from NVMe before the port opens.
+TimeoutStartSec=900
+
+# podman run --rm cleans up on exit, but a hard kill can leave the name taken.
+ExecStopPost=-/usr/bin/podman rm -f halogen-flash
+
+Restart=on-failure
+RestartSec=10
+
+# The engine wants to pin host RAM.
+LimitMEMLOCK=infinity
+
+[Install]
+WantedBy=default.target

@@ -1,125 +1,208 @@
-# Local LLM — Qwen3.8-27B on AMD Radeon AI Pro R9700
+# Local LLM — Qwen3.8-Flash-Next on AMD Strix Halo
 
-Self-hosted llama.cpp inference server for **Qwen3.8-27B** with Multi-Token Prediction (MTP), running on AMD Radeon AI Pro R9700 (RDNA 4) via Vulkan/RADV.
+Self-hosted inference for this workstation. The primary path is
+**[Halogen Flash Server](https://github.com/peonist-ai/halogen-flash-server)**
+running **Qwen3.8-Flash-Next**, an engine whose kernels are written for this
+exact GPU and this one model family. A Vulkan **llama.cpp** build is kept
+beside it for arbitrary GGUF models.
 
 ## Hardware
 
 | Component | Detail |
 |-----------|--------|
-| GPU | AMD Radeon AI Pro R9700 (32 GB VRAM, gfx1201) |
-| Driver | Vulkan via RADV (Mesa) |
-| Model | Qwen3.8-27B (UD-Q4_K_XL quant, ~16.4 GB) |
-| Context | 258k tokens, q8_0 KV cache |
-| MTP | `--spec-type draft-mtp --spec-draft-n-max 4 --model-draft <file>` |
+| CPU | AMD Ryzen AI MAX+ 395 (Strix Halo), 16 cores / 32 threads |
+| GPU | Radeon 8060S iGPU, **gfx1151**, RDNA 3.5 |
+| Memory | **128 GB** unified LPDDR5-8533, 8 channels (~256 GB/s) |
+| NPU | AMD XDNA2 (`amdxdna` loaded, `/dev/accel/accel0`) |
+| OS | Fedora 45 Workstation, kernel 7.2.11, SELinux enforcing |
+| GPU firmware | MEC `0x24` (the 2026 `linux-firmware`; needed, see below) |
+
+This machine is **unified memory, not discrete VRAM**. There is no dedicated
+graphics card: the GPU and the CPU share the same LPDDR5. That inverts the
+usual tuning advice, and it is the single most important thing about this box.
+
+> **Previous hardware.** This repo used to target a discrete Radeon AI Pro
+> R9700 (32 GB, gfx1201). The `run_qwen27b_*.sh` and `run_server.sh` scripts
+> and `systemd/llama-server-qwen27b.service` are from that machine: they
+> hardcode `/home/ugur/localllm` and a 32 GB VRAM budget, and they are **not
+> correct here**. Kept for reference only.
+
+## ⚠ BIOS: set the UMA frame buffer to its minimum
+
+**Do this first; nothing else works without it.**
+
+Most engines on AMD hardware want as much dedicated VRAM as the firmware will
+give. Halogen wants the opposite — it wants host RAM, and reaches the memory
+through GTT.
+
+On this board the carve-out defaults to a value that reserves **64.77 GiB** for
+the GPU, which the firmware memory map marks `device reserved` rather than
+System RAM. The OS then sees only 62 GiB of the installed 128 GB, and the
+62 GiB checkpoint cannot load.
+
+```
+Advanced / AMD CBS → NBIO → GFX → UMA Frame Buffer Size
+  (may be called "Dedicated Graphics Memory" or "VRAM")
+    → set to the MINIMUM explicit value (e.g. 512 MB), NOT Auto
+```
+
+Reboot, then confirm the OS can see the whole machine:
+
+```bash
+grep MemTotal /proc/meminfo     # want ~125 GiB, not ~62 GiB
+```
+
+`run_halogen_flash.sh` refuses to start while the carve-out is in the way and
+prints these instructions, so it is safe to just run it and see.
 
 ## Quick Start
 
 ```bash
-# Build upstream llama.cpp with Vulkan (required for MTP models)
-bash build_vulkan.sh
+# 1. fetch the weights (~112 GiB, resumable)
+hf download peonist-ai/halogen-qwen3.8-flash-next \
+  qwen38-flash-next-v2.hgn qwen38-flash-next-ngram.hgn \
+  qwen38-flash-next-drafter-r2-ht4.hgn qwen38-flash-next-vision.hgn tokenizer/ \
+  --local-dir ~/halogen-models
 
-# Run with auto-detected best quant and MTP
-bash run_qwen27b_mtp.sh
+# Name the files positionally, as above. Do NOT reach for `--include` with a
+# list of names: it takes ONE pattern per occurrence, so the extra names
+# become positional filenames, `--include` is then ignored with only a
+# warning, and the file named right after it is the one silently skipped.
+# Verify any change with --dry-run first; the set should be 10 files / 120 GB.
 
-# Override quant
-bash run_qwen27b_mtp.sh UD-Q5_K_XL
+# 2. pull the engine
+podman pull ghcr.io/peonist-ai/halogen-flash-server:0.21.0
 
-# Dry run (show VRAM estimation only)
-bash run_qwen27b_mtp.sh --dry-run
+# 3. preflight without starting anything
+./run_halogen_flash.sh --dry-run
+
+# 4. serve
+./run_halogen_flash.sh
 ```
 
-## Scripts
+The server listens on **:8731** and speaks both the OpenAI and the Anthropic
+Messages APIs on that one port.
 
-| Script | Context | Description |
-|--------|---------|-------------|
-| `run_qwen27b_mtp.sh` | 258k | MTP-first, auto-selects best quant fitting in VRAM |
-| `run_qwen27b_80k.sh` | 80k | Legacy launcher, MTP auto-detection |
-| `run_server.sh` | 262k | Legacy Qwen3.6-35B-A3B launcher (kept for 3.6 testing) |
-| `build_vulkan.sh` | — | Builds upstream llama.cpp with Vulkan backend |
-| `build_rocm.sh` | — | Builds turboquant fork with ROCm backend |
+## The weights
 
-## MTP (Multi-Token Prediction)
+`.hgn` is Halogen's own format. **These files will not load in llama.cpp,
+vLLM or transformers**, and llama.cpp GGUFs do not load in Halogen either
+(except via its own "bring your own GGUF" path).
 
-Unlike Qwen3.6, Qwen3.8's MTP draft head is **not fused into the main quant file** — it ships as a single file (`MTP/mtp-Qwen3.8-27B-Q4_0.gguf`) shared across every quant, and the main model gguf actually requires it: its metadata declares an extra "nextn" layer whose tensors only exist in that separate file, so loading the main model without pairing it fails with `missing tensor 'blk.64.ssm_conv1d.weight'`.
+| File | Size | Needed? |
+|------|------|---------|
+| `qwen38-flash-next-v2.hgn` | 62.1 GiB | yes — the checkpoint, ~62 GiB resident |
+| `qwen38-flash-next-ngram.hgn` | 47.7 GiB | yes — its lookup table, memory-mapped |
+| `qwen38-flash-next-drafter-r2-ht4.hgn` | 1.39 GiB | for 0.20.7+; drafting is a pure speed win |
+| `qwen38-flash-next-vision.hgn` | 0.84 GiB | optional — image input |
+| `tokenizer/` | small | yes |
 
-The run scripts auto-detect `models/MTP/mtp-Qwen3.8-27B-Q4_0.gguf` and, if present, switch to the upstream binary and add `--spec-type draft-mtp --spec-draft-n-max 4 --model-draft <file>`.
+The upstream repo also holds `w4b` (0.14's 115 GiB checkpoint), `ht43` (a
+smaller opt-in checkpoint) and `mtp`, totalling **289 GiB**. Do not clone it
+wholesale — use `--include` as above.
 
-### Available Quantizations
+Model is 179.55B parameters at 4.16 bpw across trunk, experts and draft head
+(5.25 bpw counting the FP8 n-gram table).
 
-| Quant | Size | Quality |
-|-------|------|---------|
-| UD-Q5_K_XL | 19.4 GB | Very high |
-| UD-Q4_K_XL | 16.4 GB | High (default) |
+## Performance
 
-Download from [unsloth/Qwen3.8-27B-GGUF](https://huggingface.co/unsloth/Qwen3.8-27B-GGUF):
+Vendor-measured on a 128 GB Ryzen AI MAX+ 395 at ~85 W sustained, image
+0.20.7 at its defaults. **Not yet re-measured on this box** — these are the
+numbers to check against, not results.
+
+| | Qwen3.8-Flash-Next |
+|---|---|
+| decode | 100 tok/s code · 70 prose · 121 editing code |
+| prefill (8k / 32k / 131k prompt) | 1,983 / 1,876 / 1,796 tok/s |
+| agent turn at 30–96k context | 2.1 s, first token in 1.2 s |
+| cold first turn, 34k prompt | 19 s |
+
+Prefill barely decays with depth: 131k runs at 96% of the 32k rate. At
+temperature 0 the output is byte-identical to serial greedy decode —
+speculation here is a speed optimisation, not a quality trade.
+
+## Tuning
+
+`run_halogen_flash.sh` spells out the image's defaults as overridable
+variables. The memory knob is the **KV pool**, not the slot count.
+
+| Variable | Default here | Effect |
+|----------|--------------|--------|
+| `HALOGEN_KV_POOL_POSITIONS` | 524288 | **the memory knob** — upstream measures 524288 at ~27 GiB, 262144 at ~20 GiB |
+| `HALOGEN_KV_SLOTS` | 16 | conversations generating at once; ~60 MB each |
+| `HALOGEN_CTX` | 262144 | ceiling on a single request |
+| `HALOGEN_MAX_TOK` | 32768 | prefill call size; halving gives back ~4.4 GiB for ~8% prefill |
+| `HALOGEN_VISION_TOWER` | 1 | image input (needs the vision file) |
+| `HALOGEN_PROMPT_CACHE` | 2 | session prefix reuse |
+
+If a start dies with `dmalloc: FAILED requesting ... (out of memory)`, lower
+`HALOGEN_KV_POOL_POSITIONS` to `262144` (~20 GiB) first — raising or lowering
+`HALOGEN_KV_SLOTS` will not fix it.
+
+## Fedora notes
+
+- **SELinux.** Fedora does not let a container map `/dev/kfd` unless
+  `container_use_devices` is on. The run script passes `--ipc=host`, which
+  makes Podman run the container as `spc_t` rather than `container_t`, so the
+  boolean can stay off. If you remove `--ipc=host`, run
+  `sudo setsebool -P container_use_devices true` instead.
+- **GPU firmware.** Pre-2026 firmware fails with
+  `HSA_STATUS_ERROR_INVALID_DISPATCH_PARAMETERS` on short prompts and images.
+  This box reports MEC `0x24`, which is fixed. Check with
+  `cat /sys/class/drm/card*/device/fw_version/mec_fw_version`.
+- **Stuck at `reserving the KV pool`.** GTT left allocated by a dead GPU
+  process. Reboot; removing containers does not clear it. Verify with
+  `fuser -v /dev/kfd` and `cat /sys/class/drm/card*/device/mem_info_gtt_used`.
+
+## Systemd
 
 ```bash
-hf download unsloth/Qwen3.8-27B-GGUF \
-  Qwen3.8-27B-UD-Q4_K_XL.gguf MTP/mtp-Qwen3.8-27B-Q4_0.gguf \
-  --local-dir /home/ugur/localllm/models
-```
-
-## Vulkan GPU Pinning
-
-The R9700 is exposed as `Vulkan0`. The iGPU is `Vulkan1`. The run scripts pin to the correct device:
-
-```bash
-export GGML_VK_DEVICE=0          # R9700
-export AMD_VULKAN_ICD=RADV       # Mesa Vulkan driver
-```
-
-## Systemd Service
-
-The user service is tracked in this repo at `systemd/llama-server-qwen27b.service`.
-
-Install it:
-
-```bash
-install -Dm644 systemd/llama-server-qwen27b.service ~/.config/systemd/user/llama-server-qwen27b.service
+install -Dm644 systemd/halogen-flash-server.service \
+  ~/.config/systemd/user/halogen-flash-server.service
 systemctl --user daemon-reload
+systemctl --user enable --now halogen-flash-server
+
+# so it starts without an active login session
+sudo loginctl enable-linger ugur
+
+journalctl --user -u halogen-flash-server -f
 ```
 
-Manage it:
+## Client integration
+
+### Claude Code
+
+Halogen serves the Anthropic Messages API at `/v1/messages`, so Claude Code
+talks to it directly:
 
 ```bash
-systemctl --user enable --now llama-server-qwen27b
-systemctl --user status llama-server-qwen27b
-journalctl --user -u llama-server-qwen27b -f
+export ANTHROPIC_BASE_URL=http://localhost:8731
+export ANTHROPIC_API_KEY=anything          # no key required unless HALOGEN_API_KEY is set
+export CLAUDE_CODE_MAX_OUTPUT_TOKENS=32000 # keep under the 65536 cap
+claude
 ```
 
-## VRAM Budget
+Anthropic's server-side tools (web search, code execution) are dropped with a
+log line; your own tools work. PDF document blocks return 400.
 
-The run scripts estimate available VRAM and auto-select the best quantization. Qwen3.8-27B is a hybrid linear-attention model: of its 64 layers, only every 4th (16 total) is full attention — the other 48 use a fixed-size linear/SSM recurrent state that does not grow with context, so KV cache scales far more gently than a dense model of the same size.
+### Kilo / OpenCode
 
-- **Model weights** — varies by quant (5.8–29.3 GB)
-- **KV cache** — ~7.9 GB at 258k context (q8_0), full-attention layers only
-- **Runtime overhead** — ~2.0 GB (Vulkan + activations + linear-attention state)
-
-## Submodules
-
-| Submodule | Purpose |
-|-----------|---------|
-| `llama-cpp-turboquant` | TurboQuant fork (faster kernels, no MTP) |
-| `turboquant_plus` | Benchmark profiles and quantization tools |
-| `llama.cpp` | Upstream llama.cpp (required for MTP models) |
-
-## Kilo / OpenCode Integration
-
-Both `~/.config/kilo/kilo.jsonc` and `~/.config/opencode/opencode.json` point at the llama-server via an OpenAI-compatible provider:
+`~/.config/kilo/kilo.jsonc` and `~/.config/opencode/opencode.json` use the
+OpenAI-compatible endpoint:
 
 ```jsonc
 {
-  "model": "local-qwen/qwen3.8-27b-ud-q4k-xl-mtp",
+  "model": "local-halogen/halogen-qwen3.8-flash-next",
   "provider": {
-    "local-qwen": {
+    "local-halogen": {
       "npm": "@ai-sdk/openai-compatible",
-      "name": "Local Qwen (llama.cpp)",
-      "options": { "baseURL": "http://localhost:8085/v1" },
+      "name": "Halogen Flash (Qwen3.8-Flash-Next)",
+      "options": { "baseURL": "http://localhost:8731/v1" },
       "models": {
-        "qwen3.8-27b-ud-q4k-xl-mtp": {
-          "name": "Qwen3.8 27B UD-Q4_K_XL MTP 96k (local)",
+        "halogen-qwen3.8-flash-next": {
+          "name": "Qwen3.8-Flash-Next (local, Strix Halo)",
           "tools": true,
-          "limit": { "context": 258000, "output": 20000 }
+          "limit": { "context": 262144, "output": 32000 }
         }
       }
     }
@@ -127,37 +210,50 @@ Both `~/.config/kilo/kilo.jsonc` and `~/.config/opencode/opencode.json` point at
 }
 ```
 
-## Quantization Catalogue
+## llama.cpp (secondary, for GGUF models)
 
-All available quantizations for Qwen3.8-27B (best → worst quality), from `unsloth/Qwen3.8-27B-GGUF`:
+Kept for models Halogen does not serve. Built against upstream master with
+the Vulkan backend — on gfx1151, RADV is the stable choice and holds up far
+better than ROCm at long context.
 
-| Quant | Size (GB) | Quality |
-|-------|-----------|---------|
-| UD-Q8_K_XL | 29.3 | Highest |
-| UD-Q8_K_L | 26.1 | Highest |
-| Q8_0 | 27.1 | Highest |
-| UD-Q6_K_XL | 23.6 | Very high |
-| UD-Q6_K_L | 22.5 | Very high |
-| UD-Q6_K_M | 21.5 | Very high |
-| UD-Q6_K | 20.5 | Very high |
-| UD-Q5_K_XL | 19.4 | Very high |
-| UD-Q5_K_M | 18.4 | Very high |
-| UD-Q5_K_S | 17.4 | High |
-| UD-Q4_K_XL | 16.4 | High |
-| Q4_1 | 16.3 | High |
-| UD-Q4_K_M | 15.3 | High |
-| Q4_0 | 15.0 | Medium |
-| UD-Q4_K_S | 14.3 | Medium |
-| UD-IQ4_XS | 13.3 | Medium |
-| UD-Q3_K_XL | 12.2 | Medium |
-| UD-IQ3_S | 11.2 | Low |
-| UD-IQ3_XXS | 10.2 | Low |
-| UD-Q2_K_XL | 9.2 | Low |
-| UD-IQ2_S | 7.8 | Low |
-| UD-IQ2_XXS | 6.8 | Low |
-| UD-IQ1_M | 6.3 | Low |
-| UD-IQ1_S | 5.8 | Low |
+```bash
+bash build_vulkan.sh                        # -> llama.cpp/build_vulkan/bin/llama-server
+llama.cpp/build_vulkan/bin/llama-bench -m <model.gguf>
+```
+
+Vulkan exposes the iGPU as device 0 and a `llvmpipe` software device as 1, so
+pin it:
+
+```bash
+export GGML_VK_DEVICE=0
+export AMD_VULKAN_ICD=RADV
+```
+
+Build dependencies on Fedora (the SPIR-V ones are easy to miss — cmake fails
+at configure time without them):
+
+```bash
+sudo dnf install gcc gcc-c++ cmake ninja-build libcurl-devel \
+  vulkan-tools vulkan-headers vulkan-loader-devel \
+  glslc glslang spirv-headers-devel spirv-tools-devel
+```
+
+Note that the two memory settings pull against each other: the minimum
+carve-out that Halogen needs leaves llama.cpp reaching memory through GTT
+rather than a large device-local heap. For big GGUFs, raise it with
+`amdgpu.gttsize=<MB>` on the kernel command line.
+
+## Submodules
+
+| Submodule | Purpose |
+|-----------|---------|
+| `llama.cpp` | upstream llama.cpp — the Vulkan build above |
+| `llama-cpp-turboquant` | TurboQuant fork (from the old box; not initialised) |
+| `turboquant_plus` | benchmark profiles and quantisation tools (not initialised) |
 
 ## License
 
-This repository contains configuration and scripts only. Model weights are licensed under their respective licenses (Qwen3.8 uses the Qwen License). llama.cpp is MIT licensed.
+This repository contains configuration and scripts only. Halogen Flash Server
+is proprietary (its EULA permits free use, including commercially); the
+Qwen3.8-Flash-Next weights are Apache-2.0 as repackaged by peonist-ai, with
+the base model under the Qwen licence; llama.cpp is MIT.
