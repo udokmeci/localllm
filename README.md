@@ -200,14 +200,35 @@ journalctl --user -u halogen-flash-server -f
 ### Claude Code
 
 Halogen serves the Anthropic Messages API at `/v1/messages`, so Claude Code
-talks to it directly:
+talks to it directly — no proxy or shim.
+
+Use the `claude-local` wrapper in this repo, symlinked into `~/.local/bin`:
+
+```bash
+claude-local              # interactive session on the local model
+claude-local -p "..."     # one-shot prompt
+claude-local --health     # check the server, print /health, exit
+```
+
+**Plain `claude` is deliberately left alone** and still goes to the Anthropic
+API, so the two sit side by side and there is no global state to undo. The
+wrapper checks the server first and, if nothing answers on :8731, says how to
+start it rather than failing inside the client.
+
+Equivalent by hand:
 
 ```bash
 export ANTHROPIC_BASE_URL=http://localhost:8731
-export ANTHROPIC_API_KEY=anything          # no key required unless HALOGEN_API_KEY is set
+export ANTHROPIC_API_KEY=local             # any value; the server ignores it
+                                           # unless started with HALOGEN_API_KEY
 export CLAUDE_CODE_MAX_OUTPUT_TOKENS=32000 # keep under the 65536 cap
 claude
 ```
+
+Expect one warning on every start: `claude.ai connectors are disabled because
+ANTHROPIC_API_KEY ... takes precedence over your claude.ai login`. That is
+inherent to pointing the client at a non-Anthropic base URL, and is harmless
+here.
 
 Anthropic's server-side tools (web search, code execution) are dropped with a
 log line; your own tools work. PDF document blocks return 400.
