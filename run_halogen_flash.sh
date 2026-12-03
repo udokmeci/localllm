@@ -178,8 +178,9 @@ cat <<PLAN
     models dir   $MODELS_DIR  (read-only mount)
     API port     $PORT   -> OpenAI /v1/chat/completions + Anthropic /v1/messages
     context      $CTX tokens per request
-    KV pool      $KV_POOL positions (the memory knob; upstream measures
-                 524288 at ~27 GiB and 262144 at ~20 GiB)
+    KV pool      $KV_POOL positions (the memory knob; 524288 measured
+                 at 14.4 GiB here — the engine prints the real figure at
+                 startup, trust that over any estimate)
     KV slots     $KV_SLOTS concurrent conversations
     prefill call $MAX_TOK tokens
     host RAM     ${MEMTOTAL_GIB} GiB visible

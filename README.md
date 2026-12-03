@@ -106,16 +106,43 @@ Model is 179.55B parameters at 4.16 bpw across trunk, experts and draft head
 
 ## Performance
 
-Vendor-measured on a 128 GB Ryzen AI MAX+ 395 at ~85 W sustained, image
-0.20.7 at its defaults. **Not yet re-measured on this box** — these are the
-numbers to check against, not results.
+Measured on this machine, image 0.21.0 via `run_halogen_flash.sh` defaults
+(`KV_SLOTS=16`), greedy at temperature 0, over HTTP. Upstream's own figures
+are from 0.20.7 at its defaults on a 128 GB box, for comparison.
 
-| | Qwen3.8-Flash-Next |
-|---|---|
-| decode | 100 tok/s code · 70 prose · 121 editing code |
-| prefill (8k / 32k / 131k prompt) | 1,983 / 1,876 / 1,796 tok/s |
-| agent turn at 30–96k context | 2.1 s, first token in 1.2 s |
-| cold first turn, 34k prompt | 19 s |
+| | measured here | upstream |
+|---|---|---|
+| decode, writing code | **88.4 tok/s** (1,200 tokens) | 100 tok/s |
+| prefill, 30,436-token prompt | **1,882 tok/s** | 1,876 @ 32,768 |
+| prefill, 121,547-token prompt | **2,191 tok/s** | 1,796 @ 131,072 |
+| cold start to listening | **24 s** | — |
+
+Prefill does not decay with depth here — 121k ran *faster* per token than
+30k, as fixed overhead amortises. Prefill was measured with unique
+pseudo-random prompts so the prompt cache could not serve them.
+
+Decode came in below upstream's 100 tok/s. The likely cause is this repo's
+`HALOGEN_KV_SLOTS=16` rather than the image's default of 4: upstream tunes
+concurrency mode for total throughput across streams, which is not the same
+as single-stream latency. If this box is mostly one agent at a time, try
+`HALOGEN_KV_SLOTS=4` and re-measure.
+
+### Memory footprint when loaded
+
+The engine reports its own arithmetic at startup:
+
+```
+62.9 GiB  weights locked in RAM (0.8 of it the vision tower)
+14.4 GiB  KV pool, 524,288 positions
+13.1 GiB  working memory
+--------
+90.4 GiB  total, leaving 29.7 GiB for everything else
+```
+
+Note that `free -h` and `MemAvailable` will overstate what is available by
+about 62 GiB: the kernel counts the server's locked weights as reclaimable
+file cache, and they cannot be reclaimed. GTT use sits at ~28 GiB, VRAM at
+~1 GiB — the carve-out is minimal and the pool lives in GTT, as intended.
 
 Prefill barely decays with depth: 131k runs at 96% of the 32k rate. At
 temperature 0 the output is byte-identical to serial greedy decode —
@@ -128,7 +155,7 @@ variables. The memory knob is the **KV pool**, not the slot count.
 
 | Variable | Default here | Effect |
 |----------|--------------|--------|
-| `HALOGEN_KV_POOL_POSITIONS` | 524288 | **the memory knob** — upstream measures 524288 at ~27 GiB, 262144 at ~20 GiB |
+| `HALOGEN_KV_POOL_POSITIONS` | 524288 | **the memory knob** — 14.4 GiB at this value, measured here |
 | `HALOGEN_KV_SLOTS` | 16 | conversations generating at once; ~60 MB each |
 | `HALOGEN_CTX` | 262144 | ceiling on a single request |
 | `HALOGEN_MAX_TOK` | 32768 | prefill call size; halving gives back ~4.4 GiB for ~8% prefill |
@@ -184,6 +211,13 @@ claude
 
 Anthropic's server-side tools (web search, code execution) are dropped with a
 log line; your own tools work. PDF document blocks return 400.
+
+Verified on this box: streamed replies carry the correct event sequence
+(`message_start` → `content_block_start` → `content_block_delta` →
+`content_block_stop` → `message_delta` → `message_stop`), a tool call comes
+back as a proper `tool_use` block with `stop_reason: "tool_use"`, and
+`/v1/messages/count_tokens` answers. First token in 0.43 s on a short
+prompt.
 
 ### Kilo / OpenCode
 
