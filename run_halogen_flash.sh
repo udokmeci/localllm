@@ -143,15 +143,25 @@ fi
 [ -f "$MODELS_DIR/tokenizer/tokenizer.json" ] || die "tokenizer/ missing in $MODELS_DIR"
 ok "tokenizer"
 
-VISION_ARGS=()
+# The image ships no HALOGEN_VISION_TOWER default, so the setting is always
+# passed explicitly below: leaving it unset would make "off" depend on an
+# engine default rather than on this script.
+VISION_STATE="off (text only)"
 if [ "$VISION" = "1" ]; then
     if [ -f "$MODELS_DIR/qwen38-flash-next-vision.hgn" ]; then
-        VISION_ARGS=(-e HALOGEN_VISION_TOWER=1)
-        ok "vision tower (images enabled)"
+        VISION_STATE="on ($(du -h "$MODELS_DIR/qwen38-flash-next-vision.hgn" | cut -f1) tower, locked in RAM with the weights)"
+        ok "vision tower (image input enabled)"
     else
-        warn "HALOGEN_VISION_TOWER=1 but qwen38-flash-next-vision.hgn is absent — text only"
+        VISION=0
+        warn "HALOGEN_VISION_TOWER=1 but qwen38-flash-next-vision.hgn is absent — starting text only.
+    Fetch it with:
+      hf download peonist-ai/halogen-qwen3.8-flash-next \\
+        qwen38-flash-next-vision.hgn --local-dir $MODELS_DIR"
     fi
+else
+    ok "vision tower off by request (HALOGEN_VISION_TOWER=$VISION)"
 fi
+VISION_ARGS=(-e HALOGEN_VISION_TOWER="$VISION")
 
 # ── 5. Image ─────────────────────────────────────────────────────────────────
 if [ "$DO_PULL" = "1" ]; then
@@ -183,6 +193,7 @@ cat <<PLAN
                  startup, trust that over any estimate)
     KV slots     $KV_SLOTS concurrent conversations
     prefill call $MAX_TOK tokens
+    vision       $VISION_STATE
     host RAM     ${MEMTOTAL_GIB} GiB visible
 
     Point Claude Code at it with:

@@ -27,6 +27,27 @@ usual tuning advice, and it is the single most important thing about this box.
 > hardcode `/home/ugur/localllm` and a 32 GB VRAM budget, and they are **not
 > correct here**. Kept for reference only.
 
+## Current state — this box (Strix Halo)
+
+Verified 2026-12-05. Everything below is on the Halo, not the old R9700.
+
+- **Halogen Flash Server is running**: `halogen-flash-server.service`
+  (user systemd, enabled, no restarts since 2026-12-04), podman container
+  `halogen-flash`, image `0.21.0`. `/v1/models` on **:8731** returns exactly
+  one model: `halogen-qwen3.8-flash-next` — 262,144 ctx, 65,536 max output
+  tokens, text + image input.
+- **GGUF models for llama.cpp** live in `/home/ugur/localllm/models` on this
+  box (the path is reused from the old scripts; the files below are Halo
+  downloads):
+  | File | Size | Source |
+  |------|------|--------|
+  | `UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-0000{1,2}-of-00002.gguf` | 33.7 GiB | `unsloth/Qwen4-35B-A3B-GGUF` |
+  | `MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf` | 1.9 GiB | draft head, shared across quants |
+- With Halogen loaded (~90 GiB resident), ~82 GiB of the 124 GiB stays free,
+  so the 33.7 GiB Q4_K_XL GGUF can run in llama.cpp alongside it with modest
+  context.
+- Vulkan `llama-server` is built at `llama.cpp/build_vulkan/bin/llama-server`.
+
 ## ⚠ BIOS: set the UMA frame buffer to its minimum
 
 **Do this first; nothing else works without it.**
@@ -94,7 +115,7 @@ vLLM or transformers**, and llama.cpp GGUFs do not load in Halogen either
 | `qwen38-flash-next-v2.hgn` | 62.1 GiB | yes — the checkpoint, ~62 GiB resident |
 | `qwen38-flash-next-ngram.hgn` | 47.7 GiB | yes — its lookup table, memory-mapped |
 | `qwen38-flash-next-drafter-r2-ht4.hgn` | 1.39 GiB | for 0.20.7+; drafting is a pure speed win |
-| `qwen38-flash-next-vision.hgn` | 0.84 GiB | optional — image input |
+| `qwen38-flash-next-vision.hgn` | 0.84 GiB | yes here — image input is on (see below) |
 | `tokenizer/` | small | yes |
 
 The upstream repo also holds `w4b` (0.14's 115 GiB checkpoint), `ht43` (a
@@ -159,12 +180,78 @@ variables. The memory knob is the **KV pool**, not the slot count.
 | `HALOGEN_KV_SLOTS` | 16 | conversations generating at once; ~60 MB each |
 | `HALOGEN_CTX` | 262144 | ceiling on a single request |
 | `HALOGEN_MAX_TOK` | 32768 | prefill call size; halving gives back ~4.4 GiB for ~8% prefill |
-| `HALOGEN_VISION_TOWER` | 1 | image input (needs the vision file) |
+| `HALOGEN_VISION_TOWER` | 1 | image input; needs the vision file, costs 0.84 GiB |
 | `HALOGEN_PROMPT_CACHE` | 2 | session prefix reuse |
 
 If a start dies with `dmalloc: FAILED requesting ... (out of memory)`, lower
 `HALOGEN_KV_POOL_POSITIONS` to `262144` (~20 GiB) first — raising or lowering
 `HALOGEN_KV_SLOTS` will not fix it.
+
+## Image input (vision)
+
+**On and verified on this box, 2026-12-08.** The tower is part of the default
+start: `run_halogen_flash.sh` passes `HALOGEN_VISION_TOWER=1` whenever
+`qwen38-flash-next-vision.hgn` is present, and prints `vision` in its plan.
+Confirm against the running server rather than the flag:
+
+```bash
+curl -s localhost:8731/health | python3 -m json.tool | grep -A8 '"vision"'
+```
+
+```json
+"vision": {
+    "enabled": true,
+    "endpoints": ["/v1/chat/completions", "/v1/messages", "/v1/responses"],
+    "input": "data: URL or bare base64 in an image content part; http(s) URLs are refused",
+    "max_pixels": 3686400,
+    "size_multiple": 32
+}
+```
+
+`/v1/models` advertises it too, as
+`architecture.input_modalities: ["text", "image"]` — which is what lets a
+client auto-detect the capability.
+
+### What holds in practice
+
+Measured here with 0.21.0, sending PNGs as base64:
+
+| | |
+|---|---|
+| both API shapes work | Anthropic `image` + `source.base64`, OpenAI `image_url` with a `data:` URL |
+| a 1920×1080 screenshot | **2,106 input tokens** including the prompt; prefill 1,714 tok/s, decode 51 tok/s |
+| small OCR task | text in a dark-theme terminal screenshot transcribed verbatim |
+| over the pixel cap | 2400×2000 (4.8 MP, above the 3.69 MP cap) is **accepted and downscaled**, not refused |
+| `http(s)://` image URLs | refused — fetch the bytes yourself and inline them |
+| `count_tokens` | prices images correctly before you send them |
+
+An image costs roughly 1 token per 1,000 pixels, so a full-screen grab is
+~2k tokens: cheap against a 262k window, but a long thread of screenshots
+adds up faster than text does.
+
+### Sending one by hand
+
+```bash
+B64=$(base64 -w0 shot.png)
+python3 -c "
+import json,sys
+json.dump({'model':'halogen-qwen3.8-flash-next','max_tokens':300,'temperature':0,
+  'messages':[{'role':'user','content':[
+    {'type':'image','source':{'type':'base64','media_type':'image/png','data':sys.argv[1]}},
+    {'type':'text','text':'What is in this image?'}]}]}, open('req.json','w'))" "$B64"
+
+curl -s localhost:8731/v1/messages -H 'content-type: application/json' \
+  -H 'x-api-key: local' -H 'anthropic-version: 2023-06-01' --data-binary @req.json
+```
+
+### Clients
+
+- **Claude Code** (`claude-local`) needs no configuration — it sends pasted
+  and dragged-in images as base64 `image` blocks on `/v1/messages`, which is
+  exactly what the server accepts. Verified end to end here.
+- **Kilo / OpenCode** will not offer image attachment unless the model entry
+  declares it; a manually-declared provider gets no capability
+  auto-detection. See the snippet under "Client integration" below.
 
 ## Fedora notes
 
@@ -256,7 +343,9 @@ OpenAI-compatible endpoint:
       "models": {
         "halogen-qwen3.8-flash-next": {
           "name": "Qwen3.8-Flash-Next (local, Strix Halo)",
-          "tools": true,
+          "tool_call": true,
+          "attachment": true,
+          "modalities": { "input": ["text", "image"], "output": ["text"] },
           "limit": { "context": 262144, "output": 32000 }
         }
       }
@@ -265,11 +354,23 @@ OpenAI-compatible endpoint:
 }
 ```
 
+Two of those keys matter and are easy to get wrong:
+
+- **`attachment: true`** is what enables image attachment in the client. A
+  provider declared by hand gets no capability probe, so without this the
+  server accepts images the client will never offer to send. `modalities`
+  records the same thing in the form the config schema uses for auto-detected
+  providers.
+- **`tool_call`**, not `tools`. The model object is `additionalProperties:
+  false` in `https://opencode.ai/config.json`, so a stray `tools: true` is
+  not a tool-calling switch — it is an unknown key.
+
 ## llama.cpp (secondary, for GGUF models)
 
 Kept for models Halogen does not serve. Built against upstream master with
 the Vulkan backend — on gfx1151, RADV is the stable choice and holds up far
-better than ROCm at long context.
+better than ROCm at long context. Current GGUF weights for it are listed
+under "Current state" above.
 
 ```bash
 bash build_vulkan.sh                        # -> llama.cpp/build_vulkan/bin/llama-server
