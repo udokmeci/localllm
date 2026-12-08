@@ -1,0 +1,60 @@
+#!/bin/bash
+# Launch Claude Code against the local Halogen Flash Server instead of the
+# Anthropic API. Plain `claude` is untouched — this is the opt-in path.
+#
+#   claude-local                 interactive session on the local model
+#   claude-local -p "..."        one-shot prompt
+#   claude-local --health        check the server and exit
+#
+# Halogen serves the Anthropic Messages API at /v1/messages, so Claude Code
+# talks to it natively; no proxy or shim is involved.
+
+set -euo pipefail
+
+HOST="${HALOGEN_HOST:-localhost}"
+PORT="${HALOGEN_PORT_API:-8731}"
+BASE="http://${HOST}:${PORT}"
+
+# Claude Code asks for its model's full output limit on every request, which
+# is above this server's cap (max_tokens_cap in /health, 65536 by default).
+# Keeping it under the cap also leaves room in the KV pool for other requests.
+MAX_OUT="${CLAUDE_CODE_MAX_OUTPUT_TOKENS:-32000}"
+
+health="$(curl -s --max-time 5 "$BASE/health" 2>/dev/null || true)"
+if [ -z "$health" ]; then
+    cat >&2 <<MSG
+ERROR: no Halogen server answering at $BASE
+
+       Start it:
+         cd /home/ugur/udokmeci/localllm && ./run_halogen_flash.sh
+       or, if the systemd unit is installed:
+         systemctl --user start halogen-flash-server
+
+       The run script's preflight will tell you if the BIOS VRAM carve-out
+       is back in the way (it needs the UMA frame buffer at its minimum).
+MSG
+    exit 1
+fi
+
+MODEL="$(printf '%s' "$health" | python3 -I -c 'import json,sys
+try: print(json.load(sys.stdin).get("model","?"))
+except Exception: print("?")' 2>/dev/null || echo "?")"
+
+if [ "${1:-}" = "--health" ]; then
+    printf '%s' "$health" | python3 -I -m json.tool 2>/dev/null || printf '%s\n' "$health"
+    exit 0
+fi
+
+echo "==> Claude Code -> $BASE  (model: $MODEL, max output $MAX_OUT)" >&2
+
+# ANTHROPIC_API_KEY must be non-empty or the client will not send requests;
+# the server accepts any value unless it was started with HALOGEN_API_KEY.
+export ANTHROPIC_BASE_URL="$BASE"
+export ANTHROPIC_API_KEY="${ANTHROPIC_API_KEY:-local}"
+export ANTHROPIC_AUTH_TOKEN="${ANTHROPIC_API_KEY:-local}"
+export CLAUDE_CODE_MAX_OUTPUT_TOKENS="$MAX_OUT"
+
+# Anthropic's hosted-only extras do not exist on this server.
+export CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1
+
+exec "$HOME/.local/bin/claude" "$@"
